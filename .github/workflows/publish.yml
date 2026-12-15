@@ -1,0 +1,79 @@
+name: Publish
+
+# Each app's own repository builds it and pushes the built files here, one folder an app.
+# This serves the folders as the site and puts a phone app's files on its release.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  site:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    concurrency:
+      group: pages
+      cancel-in-progress: true
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Gather the site
+        run: |
+          mkdir "$RUNNER_TEMP/site"
+          rsync -a --exclude .git --exclude .github --exclude app --exclude README.md ./ "$RUNNER_TEMP/site/"
+          touch "$RUNNER_TEMP/site/.nojekyll"
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: ${{ runner.temp }}/site
+          include-hidden-files: true
+      - id: deployment
+        uses: actions/deploy-pages@v4
+
+  # app/<name>/ holds a phone app's files. They go on the release named for it, replaced each time, so the phone
+  # always downloads from the same address. update.json and its signature go up last: they are what the installed
+  # app reads, and what they name has to be there already.
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: release
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Put each phone app on its release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          shopt -s nullglob
+          for dir in app/*/; do
+            name=$(basename "$dir")
+            [ -f "$dir/update.json" ] || continue
+            gh release view "$name" >/dev/null 2>&1 || gh release create "$name" --prerelease --target main --title "$name" --notes "The latest build of the phone app. Replaced on every build."
+            if gh release download "$name" --pattern update.json --dir "$RUNNER_TEMP/$name" --clobber 2>/dev/null && cmp -s "$RUNNER_TEMP/$name/update.json" "$dir/update.json"; then
+              echo "$name is already out."
+              continue
+            fi
+            first=()
+            for file in "$dir"*; do
+              case "$(basename "$file")" in update.json|update.json.sig) ;; *) first+=("$file") ;; esac
+            done
+            [ ${#first[@]} -eq 0 ] || gh release upload "$name" "${first[@]}" --clobber
+            last=("$dir/update.json")
+            [ -f "$dir/update.json.sig" ] && last=("$dir/update.json.sig" "$dir/update.json")
+            gh release upload "$name" "${last[@]}" --clobber
+            for old in $(gh release view "$name" --json assets -q '.assets[].name'); do
+              [ -e "$dir/$old" ] || gh release delete-asset "$name" "$old" -y
+            done
+          done
